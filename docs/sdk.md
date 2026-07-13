@@ -203,6 +203,98 @@ ws.on("message", (data) => {
 Swap `ws` for a Telegram bot's long-poll loop, a Discord gateway client, or a
 Slack socket-mode app — the contract above is all you implement.
 
+## Multiplexing many sessions in one external client
+
+The [minimal client](#minimal-client-example) watches one session. A real
+Telegram/Discord/Slack client usually watches **many** sessions at once. Upstream
+keeps one endpoint per session and no shared registry, so routing a reply back to
+the *correct* session is a client-side concern. A client picks one of two routing
+keys:
+
+1. **Thread/topic-native.** When the transport has native threads/topics (the
+   managed Telegram daemon uses this — it "scans session discovery files, opens
+   each session WebSocket, and routes Telegram replies back to the matching
+   endpoint"), map each thread/topic to a `sessionId` and answer in the thread the
+   `action_needed` was posted to. The thread identity *is* the session key.
+2. **Flat-transport registry.** On a flat channel that only offers "reply to a
+   message" (a Discord channel reply, a Slack message reply), keep a bounded
+   `outboundMessageId → { sessionId, actionId }` registry: record the chat message
+   id you post each `action_needed` under, then resolve the target session from the
+   message the human replied to.
+
+Discovery is a scan, not a singleton: enumerate `.gjc/state/sdk/*.json`, skip
+files with `stale: true` or a dead `pid`, open one WebSocket per live session, and
+re-scan when files rotate (sessions start and stop).
+
+```js
+import { readFileSync, readdirSync } from "node:fs";
+import WebSocket from "ws";
+
+const DIR = ".gjc/state/sdk";
+const CAP = 1000;
+const routes = new Map(); // outbound chat message id → { sessionId, actionId }
+const sockets = new Map(); // sessionId → { ws, token }
+
+function remember(messageId, sessionId, actionId) {
+  routes.set(messageId, { sessionId, actionId });
+  if (routes.size > CAP) routes.delete(routes.keys().next().value); // FIFO cap
+}
+
+function connectAll() {
+  for (const name of readdirSync(DIR)) {
+    if (!name.endsWith(".json")) continue;
+    const ep = JSON.parse(readFileSync(`${DIR}/${name}`, "utf8"));
+    if (ep.stale || sockets.has(ep.sessionId)) continue; // skip stale (also re-check dead pid) / already open
+    const ws = new WebSocket(`${ep.url}/?token=${encodeURIComponent(ep.token)}`);
+    sockets.set(ep.sessionId, { ws, token: ep.token });
+    ws.on("message", (data) => {
+      const msg = JSON.parse(data.toString());
+      if (msg.type === "action_needed") {
+        const postedId = postToChat(ep.sessionId, msg); // your transport's send
+        remember(postedId, ep.sessionId, msg.id);
+      } else if (msg.type === "action_resolved") {
+        for (const [id, r] of routes) if (r.actionId === msg.id) routes.delete(id);
+      } else if (msg.type === "reply_rejected") {
+        // reason === "already_answered" → resolved elsewhere; update your UI
+      } else if (msg.type === "session_closed") {
+        for (const [id, r] of routes) if (r.sessionId === ep.sessionId) routes.delete(id);
+        sockets.delete(ep.sessionId);
+      }
+    });
+    ws.on("close", () => sockets.delete(ep.sessionId));
+  }
+}
+
+// the human replied to a chat message → route to the owning session
+function onChatReply(repliedToMessageId, answer) {
+  const route = routes.get(repliedToMessageId);
+  if (!route) return; // unknown or expired target — drop
+  const sock = sockets.get(route.sessionId);
+  if (!sock) return;
+  sock.ws.send(JSON.stringify({
+    type: "reply",
+    id: route.actionId,
+    answer,
+    token: sock.token,
+    idempotencyKey: `${route.actionId}:${repliedToMessageId}`, // safe retries
+  }));
+}
+```
+
+**Robustness.**
+
+- **Invalidate on resolve.** Drop registry entries when `action_resolved` arrives
+  so a late reply to an already-answered ask cannot misroute.
+- **Expect rejections.** `reply_rejected` with `already_answered` / `unknown_action`
+  means the ask was resolved elsewhere; surface it and stop waiting on that message.
+- **Idempotent retries.** Set `idempotencyKey` on `reply`; a duplicate re-acks, while
+  the same key with a different body is rejected with `idempotency_conflict`.
+- **Stale files.** Skip `stale: true` / dead-`pid` discovery files and re-scan on
+  rotation; never cache an endpoint across a session restart (host/port/token change).
+- **Secrets.** The token comes only from the discovery file and is passed as the
+  `?token=` query parameter — never hardcode bot tokens, webhook URLs, or channel ids
+  in the client.
+
 ## Managed notification adapters
 
 GJC ships managed SDK-client adapters for Telegram, Discord, and Slack. They use
