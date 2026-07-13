@@ -74,3 +74,51 @@ describe("Discord and Slack notification adapters", () => {
 		expect(engine.routeInbound("slack", { sessionId: "session-abcdef", actionId: "missing", answer: 0 })).toBe(false);
 	});
 });
+
+describe("chat adapter mapInbound (routeFromInbound characterization)", () => {
+	const discord = createDiscordAdapter({ channelId: "c" });
+	const slack = createSlackAdapter();
+
+	test("rejects non-object input and missing/empty ids", () => {
+		expect(discord.mapInbound("nope")).toBeUndefined();
+		expect(discord.mapInbound(null)).toBeUndefined();
+		expect(discord.mapInbound(42)).toBeUndefined();
+		expect(discord.mapInbound({ actionId: "a1", answer: 0 })).toBeUndefined(); // no sessionId
+		expect(discord.mapInbound({ sessionId: "s1", answer: 0 })).toBeUndefined(); // no actionId
+		expect(discord.mapInbound({ sessionId: "", actionId: "a1", answer: 0 })).toBeUndefined(); // empty sessionId
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "", answer: 0 })).toBeUndefined(); // empty actionId
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "a1" })).toBeUndefined(); // no answer/value/text
+	});
+
+	test("answer precedence is answer ?? value ?? text", () => {
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "a1", answer: "A", value: "V", text: "T" })).toEqual({
+			sessionId: "s1",
+			actionId: "a1",
+			answer: "A",
+		});
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "a1", value: "V", text: "T" })).toEqual({
+			sessionId: "s1",
+			actionId: "a1",
+			answer: "V",
+		});
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "a1", text: "T" })).toEqual({
+			sessionId: "s1",
+			actionId: "a1",
+			answer: "T",
+		});
+	});
+
+	test("preserves numeric and object (multi-select) answers", () => {
+		expect(slack.mapInbound({ sessionId: "s1", actionId: "a1", answer: 2 })).toEqual({
+			sessionId: "s1",
+			actionId: "a1",
+			answer: 2,
+		});
+		const objectAnswer = { selected: [0, "Maybe"], custom: "note" };
+		expect(discord.mapInbound({ sessionId: "s1", actionId: "a1", answer: objectAnswer })).toEqual({
+			sessionId: "s1",
+			actionId: "a1",
+			answer: objectAnswer,
+		});
+	});
+});
